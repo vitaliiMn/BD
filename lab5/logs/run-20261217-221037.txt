@@ -1,0 +1,417 @@
+﻿===== STEP 01: Start PostgreSQL and ClickHouse =====
+PS> docker compose up -d --wait --wait-timeout 180
+ Network lab5_clickhouse_default  Creating
+ Network lab5_clickhouse_default  Created
+ Volume "lab5_clickhouse_clickhouse_data"  Creating
+ Volume "lab5_clickhouse_clickhouse_data"  Created
+ Volume "lab5_clickhouse_postgres_data"  Creating
+ Volume "lab5_clickhouse_postgres_data"  Created
+ Container lab5_clickhouse-postgres-1  Creating
+ Container lab5_clickhouse-postgres-1  Created
+ Container lab5_clickhouse-clickhouse-1  Creating
+ Container lab5_clickhouse-clickhouse-1  Created
+ Container lab5_clickhouse-postgres-1  Starting
+ Container lab5_clickhouse-postgres-1  Started
+ Container lab5_clickhouse-postgres-1  Waiting
+ Container lab5_clickhouse-postgres-1  Healthy
+ Container lab5_clickhouse-clickhouse-1  Starting
+ Container lab5_clickhouse-clickhouse-1  Started
+ Container lab5_clickhouse-postgres-1  Waiting
+ Container lab5_clickhouse-clickhouse-1  Waiting
+ Container lab5_clickhouse-postgres-1  Healthy
+ Container lab5_clickhouse-clickhouse-1  Healthy
+PS> docker compose ps
+NAME                           IMAGE                               COMMAND                  SERVICE      CREATED          STATUS                   PORTS
+lab5_clickhouse-clickhouse-1   clickhouse/clickhouse-server:24.8   "/entrypoint.sh"         clickhouse   10 seconds ago   Up 5 seconds (healthy)   127.0.0.1:8123->8123/tcp, 127.0.0.1:9000->9000/tcp, 9009/tcp
+lab5_clickhouse-postgres-1     postgres:16                         "docker-entrypoint.s…"   postgres     10 seconds ago   Up 9 seconds (healthy)   127.0.0.1:5436->5432/tcp
+PS> docker compose version
+Docker Compose version v2.35.1-desktop.1
+PS> docker info --format {{.OSType}}/{{.Architecture}}
+linux/x86_64
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT version();
+                                                       version                                                        
+----------------------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+(1 row)
+
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT version(), currentDatabase();
+   ┌─version()──┬─currentDatabase()─┐
+1. │ 24.8.14.39 │ default           │
+   └────────────┴───────────────────┘
+STEP 01: OK
+===== STEP 02: Source aggregates and read-only role =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT status, count(*) AS orders_cnt, sum(quantity) AS items_sold, sum(quantity * unit_price) AS revenue FROM app.orders GROUP BY status ORDER BY status;
+  status   | orders_cnt | items_sold |  revenue  
+-----------+------------+------------+-----------
+ cancelled |          1 |          1 |   6000.00
+ paid      |          7 |         10 | 244000.00
+(2 rows)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT has_table_privilege('clickhouse_reader','app.orders','SELECT') AS can_read, has_table_privilege('clickhouse_reader','app.orders','INSERT') AS can_insert;
+ can_read | can_insert 
+----------+------------
+ t        | f
+(1 row)
+
+STEP 02: OK
+===== STEP 03: PostgreSQL Engine definitions and remote read =====
+PS> docker compose exec -T clickhouse sh -c clickhouse-client --multiquery --echo < /lab/01_engine_and_mart.sql
+CREATE DATABASE IF NOT EXISTS analytics;
+CREATE TABLE IF NOT EXISTS analytics.pg_products
+(
+    product_id   Int32,
+    product_name String,
+    category     String,
+    list_price   Decimal(12, 2)
+)
+ENGINE = PostgreSQL(
+    'postgres:5432',
+    'shop',
+    'products',
+    'clickhouse_reader',
+    'clickhouse_pass',
+    'app'
+);
+CREATE TABLE IF NOT EXISTS analytics.pg_orders
+(
+    order_id    Int32,
+    customer_id Int32,
+    product_id Int32,
+    quantity    Int32,
+    unit_price Decimal(12, 2),
+    ordered_at DateTime,
+    status      String
+)
+ENGINE = PostgreSQL(
+    'postgres:5432',
+    'shop',
+    'orders',
+    'clickhouse_reader',
+    'clickhouse_pass',
+    'app'
+);
+CREATE TABLE IF NOT EXISTS analytics.fact_orders
+(
+    order_id    Int32,
+    customer_id Int32,
+    product_id Int32,
+    category    String,
+    quantity    Int32,
+    revenue     Decimal(18, 2),
+    ordered_at DateTime,
+    status      String,
+    loaded_at   DateTime64(6)
+)
+ENGINE = ReplacingMergeTree(loaded_at)
+PARTITION BY toYYYYMM(ordered_at)
+ORDER BY order_id;
+CREATE TABLE IF NOT EXISTS analytics.mart_daily_category
+(
+    order_date Date,
+    category   String,
+    orders_cnt UInt64,
+    items_sold UInt64,
+    revenue    Decimal(18, 2),
+    loaded_at DateTime64(6)
+)
+ENGINE = ReplacingMergeTree(loaded_at)
+PARTITION BY toYYYYMM(order_date)
+ORDER BY (order_date, category);
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SHOW CREATE TABLE analytics.pg_products;
+   ┌─statement──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+1. │ CREATE TABLE analytics.pg_products
+(
+    `product_id` Int32,
+    `product_name` String,
+    `category` String,
+    `list_price` Decimal(12, 2)
+)
+ENGINE = PostgreSQL('postgres:5432', 'shop', 'products', 'clickhouse_reader', '[HIDDEN]', 'app') │
+   └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SHOW CREATE TABLE analytics.pg_orders;
+   ┌─statement──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+1. │ CREATE TABLE analytics.pg_orders
+(
+    `order_id` Int32,
+    `customer_id` Int32,
+    `product_id` Int32,
+    `quantity` Int32,
+    `unit_price` Decimal(12, 2),
+    `ordered_at` DateTime,
+    `status` String
+)
+ENGINE = PostgreSQL('postgres:5432', 'shop', 'orders', 'clickhouse_reader', '[HIDDEN]', 'app') │
+   └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS remote_orders FROM analytics.pg_orders;
+   ┌─remote_orders─┐
+1. │             8 │
+   └───────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT * FROM analytics.pg_products ORDER BY product_id;
+   ┌─product_id─┬─product_name────────────┬─category──┬─list_price─┐
+1. │          1 │ Ноутбук Альфа           │ Ноутбуки  │      90000 │
+2. │          2 │ Мышь беспроводная       │ Периферия │       2500 │
+3. │          3 │ Клавиатура механическая │ Периферия │       7500 │
+4. │          4 │ Монитор 24 дюйма        │ Мониторы  │      18000 │
+5. │          5 │ Гарнитура офисная       │ Периферия │       6000 │
+   └────────────┴─────────────────────────┴───────────┴────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT o.order_id, p.category, o.quantity, o.unit_price, o.status FROM analytics.pg_orders o JOIN analytics.pg_products p ON o.product_id = p.product_id ORDER BY o.order_id;
+   ┌─order_id─┬─category──┬─quantity─┬─unit_price─┬─status────┐
+1. │     1001 │ Ноутбуки  │        1 │      90000 │ paid      │
+2. │     1002 │ Периферия │        2 │       2500 │ paid      │
+3. │     1003 │ Периферия │        1 │       7500 │ paid      │
+4. │     1004 │ Мониторы  │        2 │      18000 │ paid      │
+5. │     1005 │ Периферия │        1 │       6000 │ cancelled │
+6. │     1006 │ Периферия │        1 │       2500 │ paid      │
+7. │     1007 │ Ноутбуки  │        1 │      89000 │ paid      │
+8. │     1008 │ Периферия │        2 │       7000 │ paid      │
+   └──────────┴───────────┴──────────┴────────────┴───────────┘
+STEP 03: OK
+===== STEP 04: Local fact and mart definitions =====
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SHOW CREATE TABLE analytics.fact_orders;
+   ┌─statement──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+1. │ CREATE TABLE analytics.fact_orders
+(
+    `order_id` Int32,
+    `customer_id` Int32,
+    `product_id` Int32,
+    `category` String,
+    `quantity` Int32,
+    `revenue` Decimal(18, 2),
+    `ordered_at` DateTime,
+    `status` String,
+    `loaded_at` DateTime64(6)
+)
+ENGINE = ReplacingMergeTree(loaded_at)
+PARTITION BY toYYYYMM(ordered_at)
+ORDER BY order_id
+SETTINGS index_granularity = 8192 │
+   └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SHOW CREATE TABLE analytics.mart_daily_category;
+   ┌─statement──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+1. │ CREATE TABLE analytics.mart_daily_category
+(
+    `order_date` Date,
+    `category` String,
+    `orders_cnt` UInt64,
+    `items_sold` UInt64,
+    `revenue` Decimal(18, 2),
+    `loaded_at` DateTime64(6)
+)
+ENGINE = ReplacingMergeTree(loaded_at)
+PARTITION BY toYYYYMM(order_date)
+ORDER BY (order_date, category)
+SETTINGS index_granularity = 8192 │
+   └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT name, engine FROM system.tables WHERE database = 'analytics' ORDER BY name;
+   ┌─name────────────────┬─engine─────────────┐
+1. │ fact_orders         │ ReplacingMergeTree │
+2. │ mart_daily_category │ ReplacingMergeTree │
+3. │ pg_orders           │ PostgreSQL         │
+4. │ pg_products         │ PostgreSQL         │
+   └─────────────────────┴────────────────────┘
+STEP 04: OK
+===== STEP 05: Initial refresh and daily mart =====
+PS> docker compose exec -T clickhouse sh -c clickhouse-client --multiquery --echo < /lab/02_refresh.sql
+INSERT INTO analytics.fact_orders
+    (order_id, customer_id, product_id, category,
+     quantity, revenue, ordered_at, status, loaded_at)
+SELECT
+    o.order_id,
+    o.customer_id,
+    o.product_id,
+    p.category,
+    o.quantity,
+    CAST(o.quantity * o.unit_price AS Decimal(18, 2)) AS revenue,
+    o.ordered_at,
+    o.status,
+    now64(6) AS loaded_at
+FROM analytics.pg_orders AS o
+INNER JOIN analytics.pg_products AS p
+    ON o.product_id = p.product_id;
+INSERT INTO analytics.mart_daily_category
+    (order_date, category, orders_cnt, items_sold, revenue, loaded_at)
+SELECT
+    toDate(ordered_at) AS order_date,
+    category,
+    uniqExact(order_id) AS orders_cnt,
+    toUInt64(sum(quantity)) AS items_sold,
+    CAST(sum(revenue) AS Decimal(18, 2)) AS revenue,
+    now64(6) AS loaded_at
+FROM analytics.fact_orders FINAL
+WHERE status = 'paid'
+GROUP BY order_date, category;
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS fact_rows, countIf(status = 'paid') AS paid_rows FROM analytics.fact_orders FINAL;
+   ┌─fact_rows─┬─paid_rows─┐
+1. │         8 │         7 │
+   └───────────┴───────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT order_date, category, orders_cnt, items_sold, revenue FROM analytics.mart_daily_category FINAL ORDER BY order_date, category;
+   ┌─order_date─┬─category──┬─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │ 2026-01-10 │ Ноутбуки  │          1 │          1 │   90000 │
+2. │ 2026-01-10 │ Периферия │          1 │          2 │    5000 │
+3. │ 2026-01-11 │ Периферия │          1 │          1 │    7500 │
+4. │ 2026-01-12 │ Мониторы  │          1 │          2 │   36000 │
+5. │ 2026-01-13 │ Периферия │          1 │          1 │    2500 │
+6. │ 2026-01-14 │ Ноутбуки  │          1 │          1 │   89000 │
+7. │ 2026-01-15 │ Периферия │          1 │          2 │   14000 │
+   └────────────┴───────────┴────────────┴────────────┴─────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT category, sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL GROUP BY category ORDER BY category;
+   ┌─category──┬─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │ Мониторы  │          1 │          2 │   36000 │
+2. │ Ноутбуки  │          2 │          2 │  179000 │
+3. │ Периферия │          4 │          6 │   29000 │
+   └───────────┴────────────┴────────────┴─────────┘
+STEP 05: OK
+===== STEP 06: Independent reconciliation =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT count(*) AS orders_cnt, sum(quantity) AS items_sold, sum(quantity * unit_price) AS revenue FROM app.orders WHERE status = 'paid';
+ orders_cnt | items_sold |  revenue  
+------------+------------+-----------
+          7 |         10 | 244000.00
+(1 row)
+
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL;
+   ┌─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │          7 │         10 │  244000 │
+   └────────────┴────────────┴─────────┘
+STEP 06: OK
+===== STEP 07: New order: remote changes, mart stays stale =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -a -f /lab/01_new_order.sql
+INSERT INTO app.orders VALUES
+    (1009, 1, 5, 2, 5500.00, '2026-01-16 18:00', 'paid');
+INSERT 0 1
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS remote_orders FROM analytics.pg_orders;
+   ┌─remote_orders─┐
+1. │             9 │
+   └───────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS fact_rows, countIf(status = 'paid') AS paid_rows FROM analytics.fact_orders FINAL;
+   ┌─fact_rows─┬─paid_rows─┐
+1. │         8 │         7 │
+   └───────────┴───────────┘
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT count(*) AS orders_cnt, sum(quantity) AS items_sold, sum(quantity * unit_price) AS revenue FROM app.orders WHERE status = 'paid';
+ orders_cnt | items_sold |  revenue  
+------------+------------+-----------
+          8 |         12 | 255000.00
+(1 row)
+
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL;
+   ┌─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │          7 │         10 │  244000 │
+   └────────────┴────────────┴─────────┘
+STEP 07: OK
+===== STEP 08: Refresh again and verify new day =====
+PS> docker compose exec -T clickhouse sh -c clickhouse-client --multiquery --echo < /lab/02_refresh.sql
+INSERT INTO analytics.fact_orders
+    (order_id, customer_id, product_id, category,
+     quantity, revenue, ordered_at, status, loaded_at)
+SELECT
+    o.order_id,
+    o.customer_id,
+    o.product_id,
+    p.category,
+    o.quantity,
+    CAST(o.quantity * o.unit_price AS Decimal(18, 2)) AS revenue,
+    o.ordered_at,
+    o.status,
+    now64(6) AS loaded_at
+FROM analytics.pg_orders AS o
+INNER JOIN analytics.pg_products AS p
+    ON o.product_id = p.product_id;
+INSERT INTO analytics.mart_daily_category
+    (order_date, category, orders_cnt, items_sold, revenue, loaded_at)
+SELECT
+    toDate(ordered_at) AS order_date,
+    category,
+    uniqExact(order_id) AS orders_cnt,
+    toUInt64(sum(quantity)) AS items_sold,
+    CAST(sum(revenue) AS Decimal(18, 2)) AS revenue,
+    now64(6) AS loaded_at
+FROM analytics.fact_orders FINAL
+WHERE status = 'paid'
+GROUP BY order_date, category;
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT order_date, category, orders_cnt, items_sold, revenue FROM analytics.mart_daily_category FINAL WHERE order_date = '2026-01-16';
+   ┌─order_date─┬─category──┬─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │ 2026-01-16 │ Периферия │          1 │          2 │   11000 │
+   └────────────┴───────────┴────────────┴────────────┴─────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT category, sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL GROUP BY category ORDER BY category;
+   ┌─category──┬─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │ Мониторы  │          1 │          2 │   36000 │
+2. │ Ноутбуки  │          2 │          2 │  179000 │
+3. │ Периферия │          5 │          8 │   40000 │
+   └───────────┴────────────┴────────────┴─────────┘
+STEP 08: OK
+===== STEP 09: Reconcile and repeat refresh without source changes =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 postgres psql -X -U postgres -d shop -v ON_ERROR_STOP=1 -c SELECT count(*) AS orders_cnt, sum(quantity) AS items_sold, sum(quantity * unit_price) AS revenue FROM app.orders WHERE status = 'paid';
+ orders_cnt | items_sold |  revenue  
+------------+------------+-----------
+          8 |         12 | 255000.00
+(1 row)
+
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL;
+   ┌─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │          8 │         12 │  255000 │
+   └────────────┴────────────┴─────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS fact_rows, countIf(status = 'paid') AS paid_rows FROM analytics.fact_orders FINAL;
+   ┌─fact_rows─┬─paid_rows─┐
+1. │         9 │         8 │
+   └───────────┴───────────┘
+PS> docker compose exec -T clickhouse sh -c clickhouse-client --multiquery --echo < /lab/02_refresh.sql
+INSERT INTO analytics.fact_orders
+    (order_id, customer_id, product_id, category,
+     quantity, revenue, ordered_at, status, loaded_at)
+SELECT
+    o.order_id,
+    o.customer_id,
+    o.product_id,
+    p.category,
+    o.quantity,
+    CAST(o.quantity * o.unit_price AS Decimal(18, 2)) AS revenue,
+    o.ordered_at,
+    o.status,
+    now64(6) AS loaded_at
+FROM analytics.pg_orders AS o
+INNER JOIN analytics.pg_products AS p
+    ON o.product_id = p.product_id;
+INSERT INTO analytics.mart_daily_category
+    (order_date, category, orders_cnt, items_sold, revenue, loaded_at)
+SELECT
+    toDate(ordered_at) AS order_date,
+    category,
+    uniqExact(order_id) AS orders_cnt,
+    toUInt64(sum(quantity)) AS items_sold,
+    CAST(sum(revenue) AS Decimal(18, 2)) AS revenue,
+    now64(6) AS loaded_at
+FROM analytics.fact_orders FINAL
+WHERE status = 'paid'
+GROUP BY order_date, category;
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT sum(orders_cnt) AS orders_cnt, sum(items_sold) AS items_sold, sum(revenue) AS revenue FROM analytics.mart_daily_category FINAL;
+   ┌─orders_cnt─┬─items_sold─┬─revenue─┐
+1. │          8 │         12 │  255000 │
+   └────────────┴────────────┴─────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS fact_rows, countIf(status = 'paid') AS paid_rows FROM analytics.fact_orders FINAL;
+   ┌─fact_rows─┬─paid_rows─┐
+1. │         9 │         8 │
+   └───────────┴───────────┘
+STEP 09: OK
+===== STEP 10: Metadata and logical versus physical rows =====
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT database, name, engine FROM system.tables WHERE database = 'analytics' ORDER BY name;
+   ┌─database──┬─name────────────────┬─engine─────────────┐
+1. │ analytics │ fact_orders         │ ReplacingMergeTree │
+2. │ analytics │ mart_daily_category │ ReplacingMergeTree │
+3. │ analytics │ pg_orders           │ PostgreSQL         │
+4. │ analytics │ pg_products         │ PostgreSQL         │
+   └───────────┴─────────────────────┴────────────────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT table, sum(rows) AS rows_in_parts, count() AS parts FROM system.parts WHERE database = 'analytics' AND active GROUP BY table ORDER BY table;
+   ┌─table───────────────┬─rows_in_parts─┬─parts─┐
+1. │ fact_orders         │            26 │     3 │
+2. │ mart_daily_category │            23 │     3 │
+   └─────────────────────┴───────────────┴───────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS fact_rows, countIf(status = 'paid') AS paid_rows FROM analytics.fact_orders FINAL;
+   ┌─fact_rows─┬─paid_rows─┐
+1. │         9 │         8 │
+   └───────────┴───────────┘
+PS> docker compose exec -T clickhouse clickhouse-client --format PrettyCompact --query SELECT count() AS mart_logical_rows FROM analytics.mart_daily_category FINAL;
+   ┌─mart_logical_rows─┐
+1. │                 8 │
+   └───────────────────┘
+STEP 10: OK
+LAB 5 PASSED. All ten checks completed.
+Log file: logs/run-20261217-221037.txt

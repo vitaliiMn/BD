@@ -1,0 +1,49 @@
+waiting for server to start.... done
+server started
+                                                  version                                                  
+-----------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+(1 row)
+
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 4
+INSERT 0 5
+INSERT 0 8
+CREATE ROLE
+GRANT
+GRANT
+GRANT
+ALTER DEFAULT PRIVILEGES
+  status   | orders_cnt | items_sold |  revenue  
+-----------+------------+------------+-----------
+ cancelled |          1 |          1 |   6000.00
+ paid      |          7 |         10 | 244000.00
+(2 rows)
+
+ can_read | can_insert 
+----------+------------
+ t        | f
+(1 row)
+
+ category  | orders_cnt | items_sold |  revenue  
+-----------+------------+------------+-----------
+ Мониторы  |          1 |          2 |  36000.00
+ Ноутбуки  |          2 |          2 | 179000.00
+ Периферия |          4 |          6 |  29000.00
+(3 rows)
+
+INSERT 0 1
+ orders_cnt | items_sold |  revenue  
+------------+------------+-----------
+          8 |         12 | 255000.00
+(1 row)
+
+ category  | orders_cnt | items_sold | revenue  
+-----------+------------+------------+----------
+ Периферия |          1 |          2 | 11000.00
+(1 row)
+
+PostgreSQL source test passed. ClickHouse and Docker not tested here.

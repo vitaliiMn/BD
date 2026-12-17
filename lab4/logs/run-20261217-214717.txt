@@ -1,0 +1,3 @@
+﻿===== STEP 01: Start two PostgreSQL services =====
+PS> docker compose up -d --wait --wait-timeout 120
+unable to get image 'postgres:16': error during connect: Get "http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.49/images/postgres:16/json": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.

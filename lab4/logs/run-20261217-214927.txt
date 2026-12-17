@@ -1,0 +1,246 @@
+﻿===== STEP 01: Start two PostgreSQL services =====
+PS> docker compose up -d --wait --wait-timeout 120
+ Network lab4_replication_default  Creating
+ Network lab4_replication_default  Created
+ Volume "lab4_replication_publisher_data"  Creating
+ Volume "lab4_replication_publisher_data"  Created
+ Volume "lab4_replication_subscriber_data"  Creating
+ Volume "lab4_replication_subscriber_data"  Created
+ Container pg-publisher  Creating
+ Container pg-publisher  Created
+ Container pg-subscriber  Creating
+ Container pg-subscriber  Created
+ Container pg-publisher  Starting
+ Container pg-publisher  Started
+ Container pg-publisher  Waiting
+ Container pg-publisher  Healthy
+ Container pg-subscriber  Starting
+ Container pg-subscriber  Started
+ Container pg-publisher  Waiting
+ Container pg-subscriber  Waiting
+ Container pg-publisher  Healthy
+ Container pg-subscriber  Healthy
+PS> docker version --format '{{.Client.Version}} / {{.Server.Version}}'
+28.1.1 / 28.1.1
+PS> docker compose version
+Docker Compose version v2.35.1-desktop.1
+PS> docker info --format 'Docker engine: {{.OSType}}/{{.Architecture}}; memory bytes: {{.MemTotal}}'
+Docker engine: linux/x86_64; memory bytes: 3951841280
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT version();'
+                                                       version                                                        
+----------------------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+(1 row)
+
+PS> docker compose ps
+NAME            IMAGE         COMMAND                  SERVICE      CREATED          STATUS                   PORTS
+pg-publisher    postgres:16   "docker-entrypoint.s…"   publisher    12 seconds ago   Up 9 seconds (healthy)   127.0.0.1:5433->5432/tcp
+pg-subscriber   postgres:16   "docker-entrypoint.s…"   subscriber   11 seconds ago   Up 4 seconds (healthy)   127.0.0.1:5434->5432/tcp
+STEP 01: OK
+===== STEP 02: WAL level and publication =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SHOW wal_level;'
+ wal_level 
+-----------
+ logical
+(1 row)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT pubname, puballtables, pubinsert, pubupdate, pubdelete, pubtruncate FROM pg_publication;'
+   pubname    | puballtables | pubinsert | pubupdate | pubdelete | pubtruncate 
+--------------+--------------+-----------+-----------+-----------+-------------
+ products_pub | f            | t         | t         | t         | t
+(1 row)
+
+STEP 02: OK
+===== STEP 03: Initial data before subscription =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'TABLE app.products;'
+ product_id |   sku   |    name    |  price   | stock |         updated_at         
+------------+---------+------------+----------+-------+----------------------------
+          1 | SKU-001 | Клавиатура |  4500.00 |    10 | 2026-12-17 18:49:35.729201
+          2 | SKU-002 | Мышь       |  2200.00 |    15 | 2026-12-17 18:49:35.729201
+          3 | SKU-003 | Монитор    | 17500.00 |     5 | 2026-12-17 18:49:35.729201
+(3 rows)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT count(*) AS rows_before_subscription FROM app.products;'
+ rows_before_subscription 
+--------------------------
+                        0
+(1 row)
+
+STEP 03: OK
+===== STEP 04: Create subscription =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/01_create_subscription.sql
+CREATE SUBSCRIPTION products_sub
+CONNECTION 'host=publisher port=5432 dbname=appdb user=replicator password=repl_pass'
+PUBLICATION products_pub;
+psql:/sql/01_create_subscription.sql:3: NOTICE:  created replication slot "products_sub" on publisher
+CREATE SUBSCRIPTION
+SELECT subname, subenabled, subslotname, subpublications
+FROM pg_subscription;
+   subname    | subenabled | subslotname  | subpublications 
+--------------+------------+--------------+-----------------
+ products_sub | t          | products_sub | {products_pub}
+(1 row)
+
+STEP 04: OK
+===== STEP 05: Initial replication =====
+Rows match. Observed wait: 0,23 s
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT * FROM app.products ORDER BY product_id;'
+ product_id |   sku   |    name    |  price   | stock |         updated_at         
+------------+---------+------------+----------+-------+----------------------------
+          1 | SKU-001 | Клавиатура |  4500.00 |    10 | 2026-12-17 18:49:35.729201
+          2 | SKU-002 | Мышь       |  2200.00 |    15 | 2026-12-17 18:49:35.729201
+          3 | SKU-003 | Монитор    | 17500.00 |     5 | 2026-12-17 18:49:35.729201
+(3 rows)
+
+STEP 05: OK
+===== STEP 06: INSERT, UPDATE and DELETE on publisher =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/02_changes.sql
+BEGIN;
+BEGIN
+INSERT INTO app.products(product_id, sku, name, price, stock)
+VALUES (4, 'SKU-004', 'Док-станция', 12800.00, 7);
+INSERT 0 1
+UPDATE app.products SET price = 2400.00, stock = 12, updated_at = now()
+WHERE product_id = 2;
+UPDATE 1
+DELETE FROM app.products WHERE product_id = 3;
+DELETE 1
+COMMIT;
+COMMIT
+STEP 06: OK
+===== STEP 07: Compare both databases =====
+Rows match. Observed wait: 0,20 s
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT product_id, sku, price, stock FROM app.products ORDER BY product_id;'
+ product_id |   sku   |  price   | stock 
+------------+---------+----------+-------
+          1 | SKU-001 |  4500.00 |    10
+          2 | SKU-002 |  2400.00 |    12
+          4 | SKU-004 | 12800.00 |     7
+(3 rows)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT product_id, sku, price, stock FROM app.products ORDER BY product_id;'
+ product_id |   sku   |  price   | stock 
+------------+---------+----------+-------
+          1 | SKU-001 |  4500.00 |    10
+          2 | SKU-002 |  2400.00 |    12
+          4 | SKU-004 | 12800.00 |     7
+(3 rows)
+
+STEP 07: OK
+===== STEP 08: Replication monitoring =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/03_monitor_publisher.sql
+SELECT pid, usename, application_name, state, sync_state,
+       sent_lsn, write_lsn, flush_lsn
+FROM pg_stat_replication;
+ pid |  usename   | application_name |   state   | sync_state | sent_lsn  | write_lsn | flush_lsn 
+-----+------------+------------------+-----------+------------+-----------+-----------+-----------
+ 860 | replicator | products_sub     | streaming | async      | 0/1994080 | 0/1994080 | 0/1994080
+(1 row)
+
+SELECT slot_name, slot_type, active, database, confirmed_flush_lsn
+FROM pg_replication_slots;
+  slot_name   | slot_type | active | database | confirmed_flush_lsn 
+--------------+-----------+--------+----------+---------------------
+ products_sub | logical   | t      | appdb    | 0/1994080
+(1 row)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/04_monitor_subscriber.sql
+SELECT subname, received_lsn, last_msg_send_time,
+       last_msg_receipt_time, latest_end_lsn, latest_end_time
+FROM pg_stat_subscription;
+   subname    | received_lsn |      last_msg_send_time      |     last_msg_receipt_time     | latest_end_lsn |       latest_end_time        
+--------------+--------------+------------------------------+-------------------------------+----------------+------------------------------
+ products_sub | 0/1994080    | 2026-12-17 18:54:04.32029+00 | 2026-12-17 18:54:04.320345+00 | 0/1994080      | 2026-12-17 18:54:04.32029+00
+(1 row)
+
+STEP 08: OK
+===== STEP 09: Pause subscriber, insert, recover =====
+PS> docker compose stop subscriber
+ Container pg-subscriber  Stopping
+ Container pg-subscriber  Stopped
+PS> docker compose ps -a
+NAME            IMAGE         COMMAND                  SERVICE      CREATED         STATUS                              PORTS
+pg-publisher    postgres:16   "docker-entrypoint.s…"   publisher    5 minutes ago   Up 5 minutes (healthy)              127.0.0.1:5433->5432/tcp
+pg-subscriber   postgres:16   "docker-entrypoint.s…"   subscriber   5 minutes ago   Exited (0) Less than a second ago   
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/05_pause_insert.sql
+INSERT INTO app.products(product_id, sku, name, price, stock)
+VALUES (5, 'SKU-005', 'Веб-камера', 6900.00, 9);
+INSERT 0 1
+SELECT product_id, sku, price, stock FROM app.products WHERE product_id = 5;
+ product_id |   sku   |  price  | stock 
+------------+---------+---------+-------
+          5 | SKU-005 | 6900.00 |     9
+(1 row)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT slot_name, active, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name=''products_sub'';'
+  slot_name   | active | confirmed_flush_lsn 
+--------------+--------+---------------------
+ products_sub | f      | 0/1994130
+(1 row)
+
+PS> docker compose start subscriber
+ Container pg-publisher  Waiting
+ Container pg-publisher  Healthy
+ Container pg-subscriber  Starting
+ Container pg-subscriber  Started
+Rows match. Observed wait: 0,24 s
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT product_id, sku, price, stock FROM app.products WHERE product_id = 5;'
+ product_id |   sku   |  price  | stock 
+------------+---------+---------+-------
+          5 | SKU-005 | 6900.00 |     9
+(1 row)
+
+STEP 09: OK
+===== STEP 10: DDL does not replicate automatically =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/06_ddl_publisher.sql
+CREATE TABLE app.audit_notes (
+    note_id integer PRIMARY KEY,
+    note_text text NOT NULL
+);
+CREATE TABLE
+INSERT INTO app.audit_notes VALUES (1, 'Проверка DDL');
+INSERT 0 1
+TABLE app.audit_notes;
+ note_id |  note_text   
+---------+--------------
+       1 | Проверка DDL
+(1 row)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'SELECT to_regclass(''app.audit_notes'') AS subscriber_table;'
+ subscriber_table 
+------------------
+ 
+(1 row)
+
+STEP 10: OK
+===== OPTIONAL: ADD TABLE AND REFRESH PUBLICATION =====
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/07_ddl_subscriber.sql
+CREATE TABLE app.audit_notes (
+    note_id integer PRIMARY KEY,
+    note_text text NOT NULL
+);
+CREATE TABLE
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 publisher psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/08_add_publication.sql
+GRANT SELECT ON app.audit_notes TO replicator;
+GRANT
+ALTER PUBLICATION products_pub ADD TABLE app.audit_notes;
+ALTER PUBLICATION
+SELECT schemaname, tablename FROM pg_publication_tables
+WHERE pubname = 'products_pub' ORDER BY tablename;
+ schemaname |  tablename  
+------------+-------------
+ app        | audit_notes
+ app        | products
+(2 rows)
+
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -a -f /sql/09_refresh_subscription.sql
+ALTER SUBSCRIPTION products_sub REFRESH PUBLICATION;
+ALTER SUBSCRIPTION
+PS> docker compose exec -T -e PGCLIENTENCODING=UTF8 subscriber psql -X -U postgres -d appdb -v ON_ERROR_STOP=1 -c 'TABLE app.audit_notes;'
+ note_id |  note_text   
+---------+--------------
+       1 | Проверка DDL
+(1 row)
+
+LAB 4 PASSED. All ten checks and additional table refresh completed.
+Log file: logs/run-20261217-214927.txt

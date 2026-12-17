@@ -1,0 +1,254 @@
+Control run: separate real PostgreSQL 16.2 clusters on Linux x86_64 (no Docker).
+2026-12-17T19:04:06+03:00
+waiting for server to start.... done
+server started
+waiting for server to start.... done
+server started
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/publisher-init/01_init.sql
+BEGIN;
+BEGIN
+CREATE SCHEMA app;
+CREATE SCHEMA
+CREATE TABLE app.products (
+    product_id integer PRIMARY KEY,
+    sku varchar(50) NOT NULL UNIQUE,
+    name text NOT NULL,
+    price numeric(12,2) NOT NULL CONSTRAINT chk_products_price_nonnegative CHECK (price >= 0),
+    stock integer NOT NULL DEFAULT 0 CONSTRAINT chk_products_stock_nonnegative CHECK (stock >= 0),
+    updated_at timestamp NOT NULL DEFAULT now()
+);
+CREATE TABLE
+INSERT INTO app.products(product_id, sku, name, price, stock) VALUES
+    (1, 'SKU-001', 'Клавиатура', 4500.00, 10),
+    (2, 'SKU-002', 'Мышь', 2200.00, 15),
+    (3, 'SKU-003', 'Монитор', 17500.00, 5);
+INSERT 0 3
+CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'repl_pass';
+CREATE ROLE
+GRANT CONNECT ON DATABASE appdb TO replicator;
+GRANT
+GRANT USAGE ON SCHEMA app TO replicator;
+GRANT
+GRANT SELECT ON app.products TO replicator;
+GRANT
+CREATE PUBLICATION products_pub FOR TABLE app.products;
+CREATE PUBLICATION
+COMMIT;
+COMMIT
+psql -p 55434 -a -f /workspace/scratch/b9872dc3773d/04_replication/subscriber-init/01_init.sql
+BEGIN;
+BEGIN
+CREATE SCHEMA app;
+CREATE SCHEMA
+CREATE TABLE app.products (
+    product_id integer PRIMARY KEY,
+    sku varchar(50) NOT NULL UNIQUE,
+    name text NOT NULL,
+    price numeric(12,2) NOT NULL CONSTRAINT chk_products_price_nonnegative CHECK (price >= 0),
+    stock integer NOT NULL DEFAULT 0 CONSTRAINT chk_products_stock_nonnegative CHECK (stock >= 0),
+    updated_at timestamp NOT NULL DEFAULT now()
+);
+CREATE TABLE
+COMMIT;
+COMMIT
+===== 01: versions =====
+psql -p 55433 -c SELECT version();
+                                                  version                                                  
+-----------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+(1 row)
+
+psql -p 55434 -c SELECT version();
+                                                  version                                                  
+-----------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+(1 row)
+
+===== 02: WAL and publication =====
+psql -p 55433 -c SHOW wal_level; -c SELECT pubname, puballtables, pubinsert, pubupdate, pubdelete, pubtruncate FROM pg_publication;
+ wal_level 
+-----------
+ logical
+(1 row)
+
+   pubname    | puballtables | pubinsert | pubupdate | pubdelete | pubtruncate 
+--------------+--------------+-----------+-----------+-----------+-------------
+ products_pub | f            | t         | t         | t         | t
+(1 row)
+
+===== 03: before =====
+psql -p 55433 -c TABLE app.products;
+ product_id |   sku   |    name    |  price   | stock |         updated_at         
+------------+---------+------------+----------+-------+----------------------------
+          1 | SKU-001 | Клавиатура |  4500.00 |    10 | 2026-12-17 16:04:08.402073
+          2 | SKU-002 | Мышь       |  2200.00 |    15 | 2026-12-17 16:04:08.402073
+          3 | SKU-003 | Монитор    | 17500.00 |     5 | 2026-12-17 16:04:08.402073
+(3 rows)
+
+psql -p 55434 -c SELECT count(*) AS rows_before_subscription FROM app.products;
+ rows_before_subscription 
+--------------------------
+                        0
+(1 row)
+
+===== 04: subscription =====
+psql -p 55434 -a -f /workspace/scratch/b9872dc3773d/tmp/lab4-check/01_create_subscription_local.sql
+CREATE SUBSCRIPTION products_sub
+CONNECTION 'host=127.0.0.1 port=55433 dbname=appdb user=replicator password=repl_pass'
+PUBLICATION products_pub;
+psql:/workspace/scratch/b9872dc3773d/tmp/lab4-check/01_create_subscription_local.sql:3: NOTICE:  created replication slot "products_sub" on publisher
+CREATE SUBSCRIPTION
+SELECT subname, subenabled, subslotname, subpublications
+FROM pg_subscription;
+   subname    | subenabled | subslotname  | subpublications 
+--------------+------------+--------------+-----------------
+ products_sub | t          | products_sub | {products_pub}
+(1 row)
+
+===== 05: copy =====
+Rows match, observed wait (ms): 1014
+psql -p 55434 -c SELECT * FROM app.products ORDER BY product_id;
+ product_id |   sku   |    name    |  price   | stock |         updated_at         
+------------+---------+------------+----------+-------+----------------------------
+          1 | SKU-001 | Клавиатура |  4500.00 |    10 | 2026-12-17 16:04:08.402073
+          2 | SKU-002 | Мышь       |  2200.00 |    15 | 2026-12-17 16:04:08.402073
+          3 | SKU-003 | Монитор    | 17500.00 |     5 | 2026-12-17 16:04:08.402073
+(3 rows)
+
+===== 06: changes =====
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/02_changes.sql
+BEGIN;
+BEGIN
+INSERT INTO app.products(product_id, sku, name, price, stock)
+VALUES (4, 'SKU-004', 'Док-станция', 12800.00, 7);
+INSERT 0 1
+UPDATE app.products SET price = 2400.00, stock = 12, updated_at = now()
+WHERE product_id = 2;
+UPDATE 1
+DELETE FROM app.products WHERE product_id = 3;
+DELETE 1
+COMMIT;
+COMMIT
+===== 07: compare =====
+Rows match, observed wait (ms): 7
+psql -p 55433 -c SELECT product_id, sku, price, stock FROM app.products ORDER BY product_id;
+ product_id |   sku   |  price   | stock 
+------------+---------+----------+-------
+          1 | SKU-001 |  4500.00 |    10
+          2 | SKU-002 |  2400.00 |    12
+          4 | SKU-004 | 12800.00 |     7
+(3 rows)
+
+psql -p 55434 -c SELECT product_id, sku, price, stock FROM app.products ORDER BY product_id;
+ product_id |   sku   |  price   | stock 
+------------+---------+----------+-------
+          1 | SKU-001 |  4500.00 |    10
+          2 | SKU-002 |  2400.00 |    12
+          4 | SKU-004 | 12800.00 |     7
+(3 rows)
+
+===== 08: monitor =====
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/03_monitor_publisher.sql
+SELECT pid, usename, application_name, state, sync_state,
+       sent_lsn, write_lsn, flush_lsn
+FROM pg_stat_replication;
+ pid |  usename   | application_name |   state   | sync_state | sent_lsn  | write_lsn | flush_lsn 
+-----+------------+------------------+-----------+------------+-----------+-----------+-----------
+  89 | replicator | products_sub     | streaming | async      | 0/189CB30 | 0/189CB30 | 0/189C960
+(1 row)
+
+SELECT slot_name, slot_type, active, database, confirmed_flush_lsn
+FROM pg_replication_slots;
+  slot_name   | slot_type | active | database | confirmed_flush_lsn 
+--------------+-----------+--------+----------+---------------------
+ products_sub | logical   | t      | appdb    | 0/189C960
+(1 row)
+
+psql -p 55434 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/04_monitor_subscriber.sql
+SELECT subname, received_lsn, last_msg_send_time,
+       last_msg_receipt_time, latest_end_lsn, latest_end_time
+FROM pg_stat_subscription;
+   subname    | received_lsn |      last_msg_send_time       |    last_msg_receipt_time     | latest_end_lsn |        latest_end_time        
+--------------+--------------+-------------------------------+------------------------------+----------------+-------------------------------
+ products_sub | 0/189CB30    | 2026-12-17 16:04:09.535402+00 | 2026-12-17 16:04:09.53615+00 | 0/189CB30      | 2026-12-17 16:04:09.535402+00
+(1 row)
+
+===== 09: pause, insert, resume =====
+waiting for server to shut down.... done
+server stopped
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/05_pause_insert.sql
+INSERT INTO app.products(product_id, sku, name, price, stock)
+VALUES (5, 'SKU-005', 'Веб-камера', 6900.00, 9);
+INSERT 0 1
+SELECT product_id, sku, price, stock FROM app.products WHERE product_id = 5;
+ product_id |   sku   |  price  | stock 
+------------+---------+---------+-------
+          5 | SKU-005 | 6900.00 |     9
+(1 row)
+
+psql -p 55433 -c SELECT slot_name, active, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='products_sub';
+  slot_name   | active | confirmed_flush_lsn 
+--------------+--------+---------------------
+ products_sub | f      | 0/189C960
+(1 row)
+
+waiting for server to start.... done
+server started
+Rows match, observed wait (ms): 7
+psql -p 55434 -c SELECT product_id, sku, price, stock FROM app.products WHERE product_id=5;
+ product_id |   sku   |  price  | stock 
+------------+---------+---------+-------
+          5 | SKU-005 | 6900.00 |     9
+(1 row)
+
+===== 10: DDL =====
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/06_ddl_publisher.sql
+CREATE TABLE app.audit_notes (
+    note_id integer PRIMARY KEY,
+    note_text text NOT NULL
+);
+CREATE TABLE
+INSERT INTO app.audit_notes VALUES (1, 'Проверка DDL');
+INSERT 0 1
+TABLE app.audit_notes;
+ note_id |  note_text   
+---------+--------------
+       1 | Проверка DDL
+(1 row)
+
+psql -p 55434 -c SELECT to_regclass('app.audit_notes') AS subscriber_table;
+ subscriber_table 
+------------------
+ 
+(1 row)
+
+===== additional: prepare and refresh =====
+psql -p 55434 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/07_ddl_subscriber.sql
+CREATE TABLE app.audit_notes (
+    note_id integer PRIMARY KEY,
+    note_text text NOT NULL
+);
+CREATE TABLE
+psql -p 55433 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/08_add_publication.sql
+GRANT SELECT ON app.audit_notes TO replicator;
+GRANT
+ALTER PUBLICATION products_pub ADD TABLE app.audit_notes;
+ALTER PUBLICATION
+SELECT schemaname, tablename FROM pg_publication_tables
+WHERE pubname = 'products_pub' ORDER BY tablename;
+ schemaname |  tablename  
+------------+-------------
+ app        | audit_notes
+ app        | products
+(2 rows)
+
+psql -p 55434 -a -f /workspace/scratch/b9872dc3773d/04_replication/sql/09_refresh_subscription.sql
+ALTER SUBSCRIPTION products_sub REFRESH PUBLICATION;
+ALTER SUBSCRIPTION
+psql -p 55434 -c TABLE app.audit_notes;
+ note_id |  note_text   
+---------+--------------
+       1 | Проверка DDL
+(1 row)
+
+LAB 4 PASSED: all SQL operations and logical replication tested on PostgreSQL 16.2.

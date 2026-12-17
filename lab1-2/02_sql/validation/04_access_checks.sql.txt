@@ -1,0 +1,194 @@
+BEGIN;
+BEGIN
+SET LOCAL search_path TO variant_14, public;
+SET
+-- Владелец: DDL и DML разрешены; создание ролей запрещено.
+SET LOCAL ROLE variant_14_admin;
+SET
+SELECT current_user, count(*) FROM authors;
+   current_user   | count 
+------------------+-------
+ variant_14_admin |     4
+(1 row)
+
+SET LOCAL ROLE variant_14_owner;
+SET
+CREATE TABLE access_probe (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    label text NOT NULL
+);
+CREATE TABLE
+SET LOCAL ROLE variant_14_admin;
+SET
+INSERT INTO access_probe(label) VALUES ('owner');
+INSERT 0 1
+ALTER TABLE access_probe ADD COLUMN detail text;
+ALTER TABLE
+DO $$
+BEGIN
+    BEGIN
+        EXECUTE 'CREATE ROLE variant_14_forbidden_probe';
+        RAISE EXCEPTION 'FAIL: owner created role';
+    EXCEPTION WHEN insufficient_privilege THEN
+        RAISE NOTICE 'OK: owner cannot create roles';
+    END;
+END $$;
+psql:db_homework/02_sql/04_access_checks.sql:23: NOTICE:  OK: owner cannot create roles
+DO
+-- RW: SELECT, INSERT, UPDATE, DELETE разрешены; DDL запрещён.
+SET LOCAL ROLE variant_14_writer;
+SET
+SELECT current_user, count(*) FROM editions;
+   current_user    | count 
+-------------------+-------
+ variant_14_writer |     4
+(1 row)
+
+INSERT INTO authors(full_name,country) VALUES ('Access probe','Test');
+INSERT 0 1
+UPDATE authors SET country = 'Updated' WHERE full_name = 'Access probe'
+RETURNING author_id, country;
+ author_id | country 
+-----------+---------
+         5 | Updated
+(1 row)
+
+UPDATE 1
+DELETE FROM authors WHERE full_name = 'Access probe' RETURNING author_id;
+ author_id 
+-----------
+         5
+(1 row)
+
+DELETE 1
+INSERT INTO access_probe(label) VALUES ('writer') RETURNING id, label;
+ id | label  
+----+--------
+  2 | writer
+(1 row)
+
+INSERT 0 1
+UPDATE access_probe SET detail = 'updated' WHERE label = 'writer' RETURNING id, detail;
+ id | detail  
+----+---------
+  2 | updated
+(1 row)
+
+UPDATE 1
+DO $$
+BEGIN
+    BEGIN
+        EXECUTE 'CREATE TABLE variant_14.forbidden_table(id integer)';
+        RAISE EXCEPTION 'FAIL: writer created table';
+    EXCEPTION WHEN insufficient_privilege THEN
+        RAISE NOTICE 'OK: writer cannot create tables';
+    END;
+    BEGIN
+        EXECUTE 'ALTER TABLE variant_14.authors ADD COLUMN forbidden integer';
+        RAISE EXCEPTION 'FAIL: writer altered table';
+    EXCEPTION WHEN insufficient_privilege THEN
+        RAISE NOTICE 'OK: writer cannot alter tables';
+    END;
+END $$;
+psql:db_homework/02_sql/04_access_checks.sql:48: NOTICE:  OK: writer cannot create tables
+psql:db_homework/02_sql/04_access_checks.sql:48: NOTICE:  OK: writer cannot alter tables
+DO
+-- RO: SELECT разрешён, запись и DDL запрещены (включая будущие объекты).
+SET LOCAL ROLE variant_14_reader;
+SET
+SELECT current_user, count(*) FROM readers;
+   current_user    | count 
+-------------------+-------
+ variant_14_reader |     4
+(1 row)
+
+SELECT * FROM access_probe ORDER BY id;
+ id | label  | detail  
+----+--------+---------
+  1 | owner  | 
+  2 | writer | updated
+(2 rows)
+
+DO $$
+DECLARE q text;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'INSERT INTO variant_14.authors(full_name) VALUES (''forbidden'')',
+        'UPDATE variant_14.authors SET country = ''forbidden''',
+        'DELETE FROM variant_14.authors',
+        'CREATE TABLE variant_14.forbidden_table(id integer)',
+        'INSERT INTO variant_14.access_probe(label) VALUES (''forbidden'')',
+        'SELECT nextval(''variant_14.access_probe_id_seq'')'
+    ] LOOP
+        BEGIN
+            EXECUTE q;
+            RAISE EXCEPTION 'FAIL: reader executed %', q;
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE NOTICE 'OK: reader denied: %', q;
+        END;
+    END LOOP;
+END $$;
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: INSERT INTO variant_14.authors(full_name) VALUES ('forbidden')
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: UPDATE variant_14.authors SET country = 'forbidden'
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: DELETE FROM variant_14.authors
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: CREATE TABLE variant_14.forbidden_table(id integer)
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: INSERT INTO variant_14.access_probe(label) VALUES ('forbidden')
+psql:db_homework/02_sql/04_access_checks.sql:72: NOTICE:  OK: reader denied: SELECT nextval('variant_14.access_probe_id_seq')
+DO
+SELECT current_user, last_value FROM access_probe_id_seq;
+   current_user    | last_value 
+-------------------+------------
+ variant_14_reader |          2
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT rolname, rolcanlogin, rolsuper, rolcreaterole, rolcreatedb
+FROM pg_roles WHERE rolname LIKE 'variant_14_%' ORDER BY rolname;
+      rolname      | rolcanlogin | rolsuper | rolcreaterole | rolcreatedb 
+-------------------+-------------+----------+---------------+-------------
+ variant_14_admin  | t           | f        | f             | f
+ variant_14_owner  | f           | f        | f             | f
+ variant_14_reader | t           | f        | f             | f
+ variant_14_ro     | f           | f        | f             | f
+ variant_14_rw     | f           | f        | f             | f
+ variant_14_writer | t           | f        | f             | f
+(6 rows)
+
+SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'variant_14' ORDER BY tablename;
+    tablename    |    tableowner    
+-----------------+------------------
+ access_probe    | variant_14_owner
+ authors         | variant_14_owner
+ copies          | variant_14_owner
+ edition_authors | variant_14_owner
+ editions        | variant_14_owner
+ employees       | variant_14_owner
+ fines           | variant_14_owner
+ loans           | variant_14_owner
+ readers         | variant_14_owner
+ reservations    | variant_14_owner
+(10 rows)
+
+SELECT sequencename, sequenceowner FROM pg_sequences WHERE schemaname = 'variant_14' ORDER BY sequencename;
+          sequencename           |  sequenceowner   
+---------------------------------+------------------
+ access_probe_id_seq             | variant_14_owner
+ authors_author_id_seq           | variant_14_owner
+ copies_copy_id_seq              | variant_14_owner
+ editions_edition_id_seq         | variant_14_owner
+ employees_employee_id_seq       | variant_14_owner
+ fines_fine_id_seq               | variant_14_owner
+ loans_loan_id_seq               | variant_14_owner
+ readers_reader_id_seq           | variant_14_owner
+ reservations_reservation_id_seq | variant_14_owner
+(9 rows)
+
+ROLLBACK;
+ROLLBACK
+SELECT 'ACCESS CHECKS PASSED' AS result;
+        result        
+----------------------
+ ACCESS CHECKS PASSED
+(1 row)
+
